@@ -3,11 +3,13 @@
 import logging
 import threading
 from functools import wraps
+from typing import Callable, Optional
 
 from flask import Flask, jsonify, redirect, request, session, url_for
 
 from sync_app.config import Config
 from sync_app.failure_manager import FailureManager
+from sync_app.manual_retry import request_manual_retry
 from sync_app.models import SyncState
 
 logger = logging.getLogger("github_sync")
@@ -44,7 +46,13 @@ def _maybe_protect(app, auth_enabled: bool):
             app.view_functions[rule.endpoint] = _login_required(view)
 
 
-def create_app(config: Config, sync_state: SyncState, failure_manager: FailureManager, sync_trigger: callable) -> Flask:
+def create_app(
+    config: Config,
+    sync_state: SyncState,
+    failure_manager: FailureManager,
+    sync_trigger: Callable,
+    retry_trigger: Optional[Callable] = None,
+) -> Flask:
     """Build the Flask dashboard application."""
     app = Flask(__name__)
     app.secret_key = config.auth_secret_key
@@ -121,12 +129,11 @@ def create_app(config: Config, sync_state: SyncState, failure_manager: FailureMa
         return jsonify(failure_manager.get_all_failures())
 
     def _api_retry_failures():
-        if sync_state.is_running:
-            return jsonify({"ok": False, "message": "Cannot retry while sync is running"}), 409
-        count = len(failure_manager.get_all_failures())
-        failure_manager.clear_all_failures()
-        logger.info("Failure records cleared. %d record(s) will be retried on next sync.", count)
-        return jsonify({"ok": True, "message": f"Cleared {count} failure record(s). Next sync will retry these files."})
+        # Attempt the failed uploads immediately. Never clear the records here:
+        # a record is removed only by a successful upload, so a failed retry
+        # stays visible instead of being reported as queued work.
+        payload, status = request_manual_retry(sync_state, failure_manager, retry_trigger)
+        return jsonify(payload), status
 
     # Register routes
     app.add_url_rule("/", "index", _index)
@@ -152,12 +159,15 @@ class DashboardRunner:
         config: Config,
         sync_state: SyncState,
         failure_manager: FailureManager,
-        sync_trigger: callable,
+        sync_trigger: Callable,
+        retry_trigger: Optional[Callable] = None,
         host: str = "0.0.0.0",
         port: int = 8080,
     ):
         self.config = config
-        self.app = create_app(config, sync_state, failure_manager, sync_trigger)
+        self.app = create_app(
+            config, sync_state, failure_manager, sync_trigger, retry_trigger=retry_trigger
+        )
         self.host = host
         self.port = port
         self._thread: threading.Thread | None = None

@@ -186,6 +186,10 @@
     }
     warnings.slice(0,5).forEach(w=>lines.push('  '+w));
     if(warnings.length>5)lines.push('  ... and '+(warnings.length-5)+' more');
+    if(s.last_retry_result){
+      if(lines.length)lines.push('');
+      lines.push(s.last_retry_result);
+    }
     if(lines.length){
       box.textContent=lines.join('\n');
       box.style.display='block';

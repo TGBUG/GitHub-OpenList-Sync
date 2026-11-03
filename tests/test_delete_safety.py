@@ -16,6 +16,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import types
 import unittest
 
@@ -32,7 +33,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from sync_app.failure_manager import FailureManager  # noqa: E402
 from sync_app.github_client import GitHubAPIError, GitHubAuthError, GitHubClient  # noqa: E402
-from sync_app.models import SyncState  # noqa: E402
+from sync_app.manual_retry import request_manual_retry  # noqa: E402
+from sync_app.models import FailureRecord, SyncState  # noqa: E402
 from sync_app.sync_engine import SyncEngine, SyncManifest  # noqa: E402
 
 
@@ -132,6 +134,7 @@ class FakeConfig:
         allow_unauthenticated_fallback=False,
     ):
         self.github_token = None
+        self.github_usernames = ["alice"]
         self.sync_private_repos = sync_private_repos
         self.filter_mode = filter_mode
         self.repo_filter_list = repo_filter_list or []
@@ -139,6 +142,8 @@ class FakeConfig:
         self.max_threads = 2
         self.max_retries = 1
         self.retry_interval_seconds = 0
+        self.max_failures_per_minute = 10
+        self.cooldown_minutes = 5
         self.mirror_delete = mirror_delete
         self.delete_guard_min_count = delete_guard_min_count
         self.delete_guard_ratio = delete_guard_ratio
@@ -201,7 +206,12 @@ class EngineTestCase(unittest.TestCase):
 
         openlist = RecordingOpenList()
         config = FakeConfig(**config_kwargs)
-        failures = FailureManager(data_file=os.path.join(self.tmp, "failures.json"))
+        failures = FailureManager(
+            data_file=os.path.join(self.tmp, "failures.json"),
+            max_retries=config.max_retries,
+            max_failures_per_minute=config.max_failures_per_minute,
+            cooldown_minutes=config.cooldown_minutes,
+        )
         state = SyncState()
 
         engine = SyncEngine(
@@ -587,6 +597,336 @@ class TestUploadPath(EngineTestCase):
 
         self.assertEqual(openlist.removed_names, ["a.txt"])
         self.assertEqual(summary["files_deleted"], 1)
+
+
+# ---------------------------------------------------------------------------
+# Manual Retry Failures: attempt the failed uploads now, keep failures on error
+# ---------------------------------------------------------------------------
+
+
+class TestFailureRecordSerialization(unittest.TestCase):
+    def test_legacy_record_without_metadata_still_loads(self):
+        record = FailureRecord.from_dict({
+            "timestamp": 1.0,
+            "file_path": "a.txt",
+            "repo_name": "repoA",
+            "error_message": "old failure",
+            "retry_count": 2,
+        })
+        self.assertEqual(record.file_path, "a.txt")
+        self.assertEqual(record.retry_count, 2)
+        self.assertEqual(record.username, "")
+        self.assertEqual(record.github_download_url, "")
+        self.assertEqual(record.file_size, 0)
+
+    def test_retry_metadata_round_trips(self):
+        original = FailureRecord(
+            timestamp=1.0,
+            file_path="sub/a.txt",
+            repo_name="repoA",
+            error_message="upload failed",
+            retry_count=1,
+            username="alice",
+            owner="alice",
+            branch="main",
+            sha="sha-a.txt",
+            file_size=12,
+            github_download_url="https://raw.githubusercontent.com/alice/repoA/main/sub/a.txt",
+        )
+        loaded = FailureRecord.from_dict(original.to_dict())
+        self.assertEqual(loaded, original)
+
+
+class TestManualFailureRetry(EngineTestCase):
+    def _stub_download(self, engine):
+        def fake_download(task):
+            dest = os.path.join(engine._temp_dir, task.repo_name, task.file_path)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as fh:
+                fh.write(b"content")
+            return dest
+
+        engine._download_file = fake_download
+
+    @staticmethod
+    def _metadata(file_path="b.txt", repo_name="repoA", sha=None):
+        return {
+            "username": "alice",
+            "owner": "alice",
+            "branch": "main",
+            "sha": f"sha-{file_path}" if sha is None else sha,
+            "file_size": 7,
+            "github_download_url": (
+                f"https://raw.githubusercontent.com/alice/{repo_name}/main/{file_path}"
+            ),
+        }
+
+    def _seed_failure(self, engine, file_path="b.txt", repo_name="repoA",
+                      retry_times=1, metadata=True):
+        for _ in range(retry_times):
+            engine.failures.record_failure(
+                file_path,
+                repo_name,
+                "upload failed",
+                **(self._metadata(file_path, repo_name) if metadata else {}),
+            )
+
+    def test_retry_uploads_immediately_and_clears_only_on_success(self):
+        engine, openlist, state = self.make_engine(
+            router_for([repo("repoA")], tree("b.txt")),
+            self.manifest_for(("repoA", ["a.txt"])),
+        )
+        self._stub_download(engine)
+        self._seed_failure(engine)
+
+        summary = engine.retry_failures()
+
+        self.assertTrue(summary["started"])
+        self.assertEqual(summary["uploaded"], 1)
+        self.assertEqual(summary["remaining"], 0)
+        self.assertEqual(openlist.uploaded, ["/github-sync/alice/repoA/b.txt"])
+        self.assertEqual(engine.failures.get_all_failures(), [])
+        self.assertFalse(state.is_running)
+        self.assertIn("Manual retry finished", state.last_retry_result)
+
+    def test_background_retry_runs_to_completion(self):
+        engine, openlist, state = self.make_engine(
+            router_for([repo("repoA")], tree("b.txt")),
+            self.manifest_for(("repoA", ["a.txt"])),
+        )
+        self._stub_download(engine)
+        self._seed_failure(engine)
+
+        started, message = engine.start_failure_retry()
+
+        self.assertTrue(started)
+        self.assertIn("Retrying", message)
+        deadline = time.time() + 5
+        while state.is_running and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(state.is_running, "the background retry must clear is_running")
+        self.assertEqual(openlist.uploaded, ["/github-sync/alice/repoA/b.txt"])
+        self.assertEqual(engine.failures.get_all_failures(), [])
+
+    def test_failed_retry_keeps_the_record(self):
+        engine, openlist, _state = self.make_engine(
+            router_for([repo("repoA")], tree("b.txt")),
+            self.manifest_for(("repoA", ["a.txt"])),
+        )
+        self._stub_download(engine)
+        self._seed_failure(engine)
+        openlist.fail_upload = True
+
+        summary = engine.retry_failures()
+
+        records = engine.failures.get_all_failures()
+        self.assertEqual(summary["failed"], 1)
+        self.assertEqual(summary["remaining"], 1)
+        self.assertEqual(len(records), 1, "a failed retry must not lose the failure record")
+        self.assertEqual(records[0]["file_path"], "b.txt")
+        self.assertEqual(records[0]["retry_count"], 2, "the failed attempt is counted")
+        self.assertIn("Upload failed", records[0]["error_message"])
+        self.assertIn("1 failure record(s) remain", summary["message"])
+
+    def test_manual_retry_ignores_exhausted_retry_budget(self):
+        engine, openlist, _state = self.make_engine(
+            router_for([repo("repoA")], tree("b.txt")),
+            self.manifest_for(("repoA", ["a.txt"])),
+        )
+        self._stub_download(engine)
+        # max_retries is 1, so a normal cycle would never retry this record.
+        self._seed_failure(engine, retry_times=3)
+        self.assertFalse(engine.failures.should_retry("b.txt", "repoA"))
+
+        summary = engine.retry_failures()
+
+        self.assertEqual(summary["uploaded"], 1)
+        self.assertEqual(openlist.uploaded, ["/github-sync/alice/repoA/b.txt"])
+        self.assertEqual(engine.failures.get_all_failures(), [])
+
+    def test_legacy_record_is_resolved_from_manifest_and_tree(self):
+        engine, openlist, _state = self.make_engine(
+            router_for([repo("repoA")], tree("a.txt", "b.txt")),
+            self.manifest_for(("repoA", ["a.txt"])),
+        )
+        self._stub_download(engine)
+        engine.failures.record_failure("b.txt", "repoA", "old failure")
+
+        summary = engine.retry_failures()
+
+        self.assertEqual(summary["uploaded"], 1)
+        self.assertEqual(openlist.uploaded, ["/github-sync/alice/repoA/b.txt"])
+        self.assertEqual(engine.failures.get_all_failures(), [])
+        self.assertEqual(engine.manifest.get_files("alice", "repoA")["b.txt"]["sha"], "sha-b.txt")
+
+    def test_legacy_record_whose_file_is_gone_is_dropped_on_complete_tree(self):
+        engine, openlist, _state = self.make_engine(
+            router_for([repo("repoA")], tree("a.txt")),
+            self.manifest_for(("repoA", ["a.txt"])),
+        )
+        self._stub_download(engine)
+        engine.failures.record_failure("gone.txt", "repoA", "old failure")
+
+        summary = engine.retry_failures()
+
+        self.assertEqual(openlist.uploaded, [])
+        self.assertEqual(engine.failures.get_all_failures(), [])
+        self.assertIn("no longer exists", summary["message"])
+
+    def test_legacy_tree_error_does_not_block_the_retry(self):
+        engine, openlist, _state = self.make_engine(
+            router_for([repo("repoA")], {"message": "boom"}, tree_status=500),
+            self.manifest_for(("repoA", ["a.txt"])),
+        )
+        self._stub_download(engine)
+        engine.failures.record_failure("b.txt", "repoA", "old failure")
+
+        summary = engine.retry_failures()
+
+        self.assertEqual(summary["uploaded"], 1)
+        self.assertEqual(openlist.uploaded, ["/github-sync/alice/repoA/b.txt"])
+        self.assertEqual(engine.failures.get_all_failures(), [])
+
+    def test_unresolvable_legacy_record_is_kept(self):
+        engine, openlist, _state = self.make_engine(
+            router_for([], tree()),
+            self.manifest_for(("another", ["a.txt"])),
+        )
+        self._stub_download(engine)
+        engine.failures.record_failure("a.txt", "ghost", "old failure")
+
+        summary = engine.retry_failures()
+
+        self.assertEqual(openlist.uploaded, [])
+        self.assertEqual(summary["remaining"], 1)
+        self.assertTrue(summary["skipped"])
+        self.assertEqual(len(engine.failures.get_all_failures()), 1)
+
+    def test_refuses_to_retry_while_sync_is_running(self):
+        engine, openlist, state = self.make_engine(
+            router_for([repo("repoA")], tree("b.txt")),
+            self.manifest_for(("repoA", ["a.txt"])),
+        )
+        self._stub_download(engine)
+        self._seed_failure(engine)
+        state.is_running = True
+
+        started, message = engine.start_failure_retry()
+
+        self.assertFalse(started)
+        self.assertIn("Cannot retry", message)
+        self.assertEqual(openlist.uploaded, [])
+        self.assertEqual(len(engine.failures.get_all_failures()), 1)
+
+    def test_no_failure_records_is_not_an_error(self):
+        engine, _openlist, _state = self.make_engine(
+            router_for([], tree()), self.manifest_for()
+        )
+        started, message = engine.start_failure_retry()
+        self.assertFalse(started)
+        self.assertIn("No failure records", message)
+
+    def test_normal_cycle_stores_retry_metadata(self):
+        engine, openlist, _state = self.make_engine(
+            router_for([repo("repoA")], tree("a.txt", "b.txt")),
+            self.manifest_for(("repoA", ["a.txt"])),
+        )
+        self._stub_download(engine)
+        openlist.fail_upload = True
+
+        engine._sync_user("alice", include_private=False)
+
+        records = engine.failures.get_all_failures()
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record["file_path"], "b.txt")
+        self.assertEqual(record["username"], "alice")
+        self.assertEqual(record["owner"], "alice")
+        self.assertEqual(record["branch"], "main")
+        self.assertEqual(record["sha"], "sha-b.txt")
+        self.assertEqual(record["file_size"], 1)
+        self.assertEqual(
+            record["github_download_url"],
+            "https://raw.githubusercontent.com/alice/repoA/main/b.txt",
+        )
+
+
+class _FakeState:
+    def __init__(self, running=False):
+        self.is_running = running
+
+
+class _FakeFailureManager:
+    def __init__(self, records):
+        self.records = records
+        self.clear_called = False
+
+    def get_all_failures(self):
+        return self.records
+
+    def clear_all_failures(self):  # pragma: no cover - must never be called here
+        self.clear_called = True
+        self.records = []
+
+
+class TestManualRetryRequestPolicy(unittest.TestCase):
+    def test_requests_immediate_retry_without_clearing_records(self):
+        state = _FakeState(running=False)
+        failures = _FakeFailureManager([{"file_path": "a.txt"}])
+        calls = []
+
+        def trigger():
+            calls.append(True)
+            return True, "Retrying 1 failure record(s) now."
+
+        payload, status = request_manual_retry(state, failures, trigger)
+
+        self.assertEqual(status, 202)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(calls, [True], "the retry must start immediately")
+        self.assertEqual(len(failures.records), 1, "records must survive the request")
+        self.assertFalse(failures.clear_called, "Retry Failures must not clear records")
+
+    def test_refuses_while_running(self):
+        failures = _FakeFailureManager([{"file_path": "a.txt"}])
+        called = []
+        payload, status = request_manual_retry(
+            _FakeState(running=True), failures, lambda: called.append(True)
+        )
+        self.assertEqual(status, 409)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(called, [])
+
+    def test_no_records_does_not_start_a_retry(self):
+        failures = _FakeFailureManager([])
+        called = []
+        payload, status = request_manual_retry(
+            _FakeState(running=False), failures, lambda: called.append(True)
+        )
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(called, [])
+
+    def test_failed_start_is_reported(self):
+        failures = _FakeFailureManager([{"file_path": "a.txt"}])
+        payload, status = request_manual_retry(
+            _FakeState(running=False),
+            failures,
+            lambda: (False, "retry thread could not start"),
+        )
+        self.assertEqual(status, 409)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(len(failures.records), 1)
+
+    def test_trigger_exception_is_reported_loudly(self):
+        failures = _FakeFailureManager([{"file_path": "a.txt"}])
+
+        def boom():
+            raise RuntimeError("engine unavailable")
+
+        payload, status = request_manual_retry(_FakeState(running=False), failures, boom)
+        self.assertEqual(status, 500)
+        self.assertIn("engine unavailable", payload["message"])
 
 
 # ---------------------------------------------------------------------------

@@ -163,8 +163,21 @@ class SyncEngine:
 
     def run_sync(self) -> dict:
         """Run a full sync cycle for all configured users. Returns summary dict."""
-        self.state.is_running = True
-        self.state.reset()
+        with self._state_lock:
+            if self.state.is_running:
+                logger.warning(
+                    "A sync or manual retry is already running; refusing to start another cycle."
+                )
+                return {
+                    "repos_synced": 0,
+                    "files_uploaded": 0,
+                    "files_deleted": 0,
+                    "files_failed": 0,
+                    "errors": ["another sync/retry is already running"],
+                    "warnings": [],
+                }
+            self.state.is_running = True
+            self.state.reset()
         start_time = time.time()
 
         usernames = self.config.github_usernames
@@ -261,6 +274,375 @@ class SyncEngine:
             self._update_current_file(None)
             self._update_current_repo(None)
             self._update_current_user(None)
+
+    # ------------------------------------------------------------------
+    # Manual retry of failed uploads
+    # ------------------------------------------------------------------
+
+    def start_failure_retry(self) -> tuple[bool, str]:
+        """Start retrying every failed upload now, in a background thread.
+
+        Returns (started, message). Failure records are *not* cleared up
+        front: each record is removed only after its file has been uploaded
+        successfully, so a failed retry stays visible and retryable.
+        """
+        started, message, records = self._prepare_failure_retry()
+        if not started:
+            return False, message
+
+        try:
+            thread = threading.Thread(
+                target=self._execute_failure_retry,
+                args=(records,),
+                daemon=True,
+                name="failure-retry",
+            )
+            thread.start()
+        except Exception as e:
+            logger.exception("Could not start the manual retry thread: %s", e)
+            with self._state_lock:
+                self.state.is_running = False
+                self.state.last_retry_result = f"Manual retry could not start: {e}"
+            return False, f"Could not start retry: {e}"
+
+        logger.info("Manual retry started for %d failure record(s).", len(records))
+        return True, message
+
+    def retry_failures(self) -> dict:
+        """Retry every failed upload synchronously (used by tests/CLI)."""
+        started, message, records = self._prepare_failure_retry()
+        if not started:
+            return {
+                "started": False,
+                "message": message,
+                "uploaded": 0,
+                "failed": 0,
+                "remaining": len(self.failures.get_all_failures()),
+                "skipped": [],
+            }
+        return self._execute_failure_retry(records)
+
+    def _prepare_failure_retry(self) -> tuple[bool, str, list[dict]]:
+        with self._state_lock:
+            if self.state.is_running:
+                return False, "Cannot retry while a sync or retry is running.", []
+            records = self.failures.get_all_failures()
+            if not records:
+                return False, "No failure records to retry.", []
+            self.state.reset()
+            self.state.is_running = True
+            self.state.last_retry_time = time.time()
+            self.state.last_retry_result = (
+                f"Manual retry started: retrying {len(records)} failure record(s) now..."
+            )
+        return True, f"Retrying {len(records)} failure record(s) now.", records
+
+    def _execute_failure_retry(self, records: list[dict]) -> dict:
+        start_time = time.time()
+        skipped: list[str] = []
+        fatal_error: Optional[str] = None
+        tasks: list[tuple[SyncTask, str]] = []
+        result = "Manual retry did not run."
+
+        try:
+            # A manual retry is an explicit user action: do not let a cooldown
+            # from the previous cycle silently skip every attempt. Records are
+            # left untouched so failures remain visible.
+            self.failures.reset_failure_control()
+            tasks, skipped = self._build_retry_tasks(records)
+            for reason in skipped:
+                logger.warning("Manual retry skipped a failure record: %s", reason)
+
+            with self._state_lock:
+                self.state.total_files = len(tasks)
+
+            logger.info(
+                "Manual retry: attempting %d failed upload(s) now (%d record(s) could not be queued).",
+                len(tasks), len(skipped),
+            )
+
+            if tasks:
+                os.makedirs(self._temp_dir, exist_ok=True)
+                with ThreadPoolExecutor(max_workers=self.config.max_threads) as executor:
+                    futures = {
+                        executor.submit(self._process_task, task, username): task
+                        for task, username in tasks
+                    }
+                    for future in as_completed(futures):
+                        if self.state.stop_requested:
+                            executor.shutdown(wait=False, cancel_futures=True)
+                            logger.info("Manual retry stopped by user request.")
+                            break
+                        try:
+                            future.result()
+                        except Exception:
+                            logger.exception("Unhandled error while retrying a failed upload")
+        except Exception as e:
+            fatal_error = str(e)
+            logger.exception("Manual retry aborted unexpectedly: %s", e)
+        finally:
+            with self._state_lock:
+                uploaded = self.state.completed_files
+                failed = self.state.failed_files
+                stopped = self.state.stop_requested
+                self.state.is_running = False
+                self.state.current_file = None
+                self.state.current_repo = None
+                self.state.current_user = None
+
+            remaining = len(self.failures.get_all_failures())
+            elapsed = time.time() - start_time
+            parts = [f"{uploaded} uploaded"]
+            if failed:
+                parts.append(f"{failed} still failing")
+            if skipped:
+                parts.append(f"{len(skipped)} failure record(s) could not be queued")
+            if stopped:
+                parts.append("stopped by user request")
+            parts.append(f"{remaining} failure record(s) remain")
+
+            if fatal_error:
+                result = f"Manual retry aborted after {elapsed:.1f}s: {fatal_error}"
+            else:
+                result = f"Manual retry finished in {elapsed:.1f}s: " + ", ".join(parts) + "."
+                if skipped:
+                    result += " " + " | ".join(skipped[:3])
+                    if len(skipped) > 3:
+                        result += f" | ... and {len(skipped) - 3} more"
+
+            with self._state_lock:
+                self.state.last_retry_result = result
+
+            if fatal_error:
+                logger.error(result)
+            elif failed or skipped or stopped:
+                logger.warning(result)
+            else:
+                logger.info(result)
+
+        return {
+            "started": True,
+            "message": result,
+            "uploaded": uploaded,
+            "failed": failed,
+            "remaining": remaining,
+            "skipped": skipped,
+            "stopped": stopped,
+            "elapsed": elapsed,
+        }
+
+    def _build_retry_tasks(
+        self, records: list[dict],
+    ) -> tuple[list[tuple[SyncTask, str]], list[str]]:
+        """Turn failure records into upload tasks, resolving legacy records.
+
+        New records carry everything needed (user, owner, branch, URL, sha).
+        Records written by older versions only have file+repo, so the owner
+        and metadata are looked up in the manifest and, if necessary, via the
+        GitHub API.
+        """
+        tasks: list[tuple[SyncTask, str]] = []
+        skipped: list[str] = []
+        cache: dict = {"repo_index": None, "repo_index_errors": [], "trees": {}}
+
+        for record in records:
+            file_path = record.get("file_path") or ""
+            repo_name = record.get("repo_name") or ""
+            try:
+                source, reason = self._retry_source_for(record, cache)
+            except Exception as e:
+                logger.exception("Could not prepare a retry for %s/%s", repo_name, file_path)
+                skipped.append(f"{repo_name}/{file_path}: retry preparation failed ({e})")
+                continue
+
+            if source is None:
+                skipped.append(reason or f"{repo_name}/{file_path}: could not be resolved")
+                continue
+
+            tasks.append((
+                SyncTask(
+                    file_path=file_path,
+                    repo_name=source["repo_name"],
+                    github_download_url=source["download_url"],
+                    file_size=source["file_size"],
+                    sha=source["sha"],
+                    # A manual retry starts a fresh attempt budget; otherwise a
+                    # record that already reached max_retries could never run.
+                    retry_count=0,
+                ),
+                source["username"],
+            ))
+
+        return tasks, skipped
+
+    def _retry_source_for(
+        self, record: dict, cache: dict,
+    ) -> tuple[Optional[dict], Optional[str]]:
+        """Return (retry source, skip reason) for one failure record."""
+        file_path = record.get("file_path") or ""
+        repo_name = record.get("repo_name") or ""
+        if not file_path or not repo_name:
+            return None, "failure record is missing its file path or repo name"
+
+        username = (record.get("username") or "").strip()
+        owner = (record.get("owner") or "").strip()
+        branch = (record.get("branch") or "").strip()
+        download_url = (record.get("github_download_url") or "").strip()
+        sha = record.get("sha") or ""
+        file_size = record.get("file_size") or 0
+
+        url_owner, _url_repo, url_branch = self._parse_github_download_url(download_url)
+        username = username or url_owner
+        owner = owner or url_owner or username
+        branch = branch or url_branch
+
+        if username and owner and branch:
+            if not download_url:
+                download_url = (
+                    f"https://raw.githubusercontent.com/{owner}/{repo_name}/{branch}/{file_path}"
+                )
+            return {
+                "username": username,
+                "owner": owner,
+                "repo_name": repo_name,
+                "download_url": download_url,
+                "sha": sha,
+                "file_size": file_size,
+            }, None
+
+        # Legacy record: no retry metadata. Find the repository locally first
+        # (the manifest usually has it), then fall back to a GitHub listing.
+        candidates = self._manifest_retry_candidates(repo_name, file_path)
+        if not candidates:
+            candidates = self._search_retry_repos(cache, repo_name)
+
+        if not candidates:
+            errors = cache.get("repo_index_errors") or []
+            if errors:
+                return None, (
+                    f"{repo_name}/{file_path}: could not search GitHub repositories "
+                    f"({'; '.join(errors)})"
+                )
+            return None, f"{repo_name}/{file_path}: no matching repository for configured user(s)"
+
+        unique = {}
+        for candidate in candidates:
+            key = (
+                candidate["username"].casefold(),
+                candidate["owner"].casefold(),
+                candidate["repo_name"].casefold(),
+            )
+            unique[key] = candidate
+        if len(unique) > 1:
+            return None, (
+                f"{repo_name}/{file_path}: found in multiple accounts/repositories; "
+                f"cannot tell which one to retry"
+            )
+
+        candidate = next(iter(unique.values()))
+        username = candidate["username"]
+        owner = candidate["owner"]
+        repo_name = candidate["repo_name"]
+        branch = candidate["branch"] or "main"
+
+        tree = self._retry_tree(cache, owner, repo_name, branch)
+        info = None
+        if tree is not None:
+            info = next((f for f in tree.files if f.path == file_path), None)
+            if info is None and tree.complete:
+                # Positive evidence: a complete listing says this file is gone.
+                # Drop the retry record; there is nothing left to upload.
+                self.failures.clear_failure(file_path, record.get("repo_name") or repo_name)
+                return None, (
+                    f"{repo_name}/{file_path}: no longer exists on GitHub; "
+                    f"removed its stale failure record"
+                )
+
+        return {
+            "username": username,
+            "owner": owner,
+            "repo_name": repo_name,
+            "download_url": (
+                f"https://raw.githubusercontent.com/{owner}/{repo_name}/{branch}/{file_path}"
+            ),
+            "sha": info.sha if info is not None else candidate.get("sha", ""),
+            "file_size": info.size if info is not None else 0,
+        }, None
+
+    def _manifest_retry_candidates(self, repo_name: str, file_path: str) -> list[dict]:
+        """Find a failed repo in the local manifest, case-insensitively."""
+        candidates: list[dict] = []
+        for username in self.config.github_usernames:
+            for tracked in self.manifest.list_repos(username):
+                if tracked.casefold() != repo_name.casefold():
+                    continue
+                entry = self.manifest.get_entry(username, tracked) or {}
+                files = entry.get("files") or {}
+                candidates.append({
+                    "username": username,
+                    "owner": username,
+                    "repo_name": tracked,
+                    "branch": entry.get("branch") or "main",
+                    "sha": (files.get(file_path) or {}).get("sha", ""),
+                })
+        return candidates
+
+    def _search_retry_repos(self, cache: dict, repo_name: str) -> list[dict]:
+        """Search every configured user's repositories (legacy records only)."""
+        if cache.get("repo_index") is None:
+            index: dict[str, list[dict]] = {}
+            for username in self.config.github_usernames:
+                try:
+                    repos = self.github.fetch_repos(
+                        username,
+                        allow_unauthenticated_fallback=self.config.allow_unauthenticated_fallback,
+                    )
+                except GitHubAPIError as e:
+                    logger.warning(
+                        "Could not search %s's repositories to resolve a failed upload: %s",
+                        username, e,
+                    )
+                    cache["repo_index_errors"].append(f"{username}: {e}")
+                    continue
+                for repo in repos:
+                    index.setdefault(repo.name.casefold(), []).append({
+                        "username": username,
+                        "owner": repo.owner or username,
+                        "repo_name": repo.name,
+                        "branch": repo.default_branch or "main",
+                        "sha": "",
+                    })
+            cache["repo_index"] = index
+
+        return cache["repo_index"].get(repo_name.casefold(), [])
+
+    def _retry_tree(self, cache: dict, owner: str, repo: str, branch: str):
+        """Read (and cache) a file tree while refreshing legacy metadata."""
+        key = (owner.casefold(), repo.casefold(), branch)
+        if key in cache["trees"]:
+            return cache["trees"][key]
+        try:
+            tree = self.github.get_file_tree(owner, repo, branch)
+        except GitHubAPIError as e:
+            logger.warning(
+                "Could not read %s/%s@%s while preparing a failed upload: %s",
+                owner, repo, branch, e,
+            )
+            tree = None
+        cache["trees"][key] = tree
+        return tree
+
+    @staticmethod
+    def _parse_github_download_url(url: str) -> tuple[str, str, str]:
+        """Split a raw.githubusercontent.com URL into (owner, repo, branch)."""
+        prefix = "https://raw.githubusercontent.com/"
+        if not url or not url.startswith(prefix):
+            return "", "", ""
+        parts = url[len(prefix):].split("/", 2)
+        if len(parts) < 3:
+            return "", "", ""
+        owner, repo, rest = parts
+        return owner, repo, rest.split("/", 1)[0]
 
     # ------------------------------------------------------------------
     # Per-user sync
@@ -698,7 +1080,20 @@ class SyncEngine:
                 else:
                     task.status = TaskStatus.FAILED
                     task.error_message = str(e)
-                    self.failures.record_failure(task.file_path, task.repo_name, str(e))
+                    owner, _repo, branch = self._parse_github_download_url(
+                        task.github_download_url
+                    )
+                    self.failures.record_failure(
+                        task.file_path,
+                        task.repo_name,
+                        str(e),
+                        username=username,
+                        owner=owner,
+                        branch=branch,
+                        sha=task.sha,
+                        file_size=task.file_size,
+                        github_download_url=task.github_download_url,
+                    )
                     with self._state_lock:
                         self.state.failed_files += 1
 

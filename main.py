@@ -134,6 +134,7 @@ def main():
         sync_state=sync_state,
         failure_manager=failure_manager,
         sync_trigger=sync_trigger,
+        retry_trigger=engine.start_failure_retry,
         host=config.web_host,
         port=config.web_port,
     )

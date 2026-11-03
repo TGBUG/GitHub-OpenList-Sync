@@ -85,11 +85,26 @@ class SyncTask:
 
 @dataclass
 class FailureRecord:
+    """A file upload that failed and is waiting to be retried.
+
+    The fields after retry_count are retry metadata. They let a manual retry
+    rebuild the upload task and try again immediately, without waiting for the
+    next scheduled scan. Records written by older versions only contain the
+    first five fields; :class:`SyncEngine` resolves those lazily on the first
+    manual retry.
+    """
+
     timestamp: float
     file_path: str
     repo_name: str
     error_message: str
     retry_count: int
+    username: str = ""
+    owner: str = ""
+    branch: str = ""
+    sha: str = ""
+    file_size: int = 0
+    github_download_url: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -98,6 +113,12 @@ class FailureRecord:
             "repo_name": self.repo_name,
             "error_message": self.error_message,
             "retry_count": self.retry_count,
+            "username": self.username,
+            "owner": self.owner,
+            "branch": self.branch,
+            "sha": self.sha,
+            "file_size": self.file_size,
+            "github_download_url": self.github_download_url,
         }
 
     @classmethod
@@ -106,8 +127,14 @@ class FailureRecord:
             timestamp=d["timestamp"],
             file_path=d["file_path"],
             repo_name=d["repo_name"],
-            error_message=d["error_message"],
-            retry_count=d["retry_count"],
+            error_message=d.get("error_message", ""),
+            retry_count=d.get("retry_count", 0),
+            username=d.get("username", ""),
+            owner=d.get("owner", ""),
+            branch=d.get("branch", ""),
+            sha=d.get("sha", ""),
+            file_size=d.get("file_size", 0) or 0,
+            github_download_url=d.get("github_download_url", ""),
         )
 
 
@@ -126,6 +153,8 @@ class SyncState:
     current_user: Optional[str] = None
     last_error: Optional[str] = None
     last_warnings: list[str] = field(default_factory=list)
+    last_retry_time: Optional[float] = None
+    last_retry_result: Optional[str] = None
 
     @property
     def progress_pct(self) -> float:
@@ -144,6 +173,8 @@ class SyncState:
         self.current_user = None
         self.last_error = None
         self.last_warnings = []
+        self.last_retry_time = None
+        self.last_retry_result = None
 
     def to_dict(self) -> dict:
         return {
@@ -160,4 +191,6 @@ class SyncState:
             "stop_requested": self.stop_requested,
             "last_error": self.last_error,
             "last_warnings": self.last_warnings,
+            "last_retry_time": self.last_retry_time,
+            "last_retry_result": self.last_retry_result,
         }

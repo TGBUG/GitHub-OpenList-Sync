@@ -59,8 +59,25 @@ class FailureManager:
     # Failure recording
     # ------------------------------------------------------------------
 
-    def record_failure(self, file_path: str, repo_name: str, error_message: str):
-        """Record a file sync failure."""
+    def record_failure(
+        self,
+        file_path: str,
+        repo_name: str,
+        error_message: str,
+        *,
+        username: str = "",
+        owner: str = "",
+        branch: str = "",
+        sha: str = "",
+        file_size: int = 0,
+        github_download_url: str = "",
+    ):
+        """Record a file sync failure.
+
+        The retry metadata is stored alongside the record so that a manual
+        retry can rebuild the upload task immediately. Passing empty metadata
+        on an update never erases metadata that is already known.
+        """
         now = time.time()
         with self._lock:
             # Check if there's an existing record for this file
@@ -69,6 +86,14 @@ class FailureManager:
                 existing.timestamp = now
                 existing.retry_count += 1
                 existing.error_message = error_message
+                existing.username = username or existing.username
+                existing.owner = owner or existing.owner
+                existing.branch = branch or existing.branch
+                existing.sha = sha or existing.sha
+                existing.file_size = file_size or existing.file_size
+                existing.github_download_url = (
+                    github_download_url or existing.github_download_url
+                )
             else:
                 record = FailureRecord(
                     timestamp=now,
@@ -76,6 +101,12 @@ class FailureManager:
                     repo_name=repo_name,
                     error_message=error_message,
                     retry_count=1,
+                    username=username,
+                    owner=owner,
+                    branch=branch,
+                    sha=sha,
+                    file_size=file_size,
+                    github_download_url=github_download_url,
                 )
                 self._records.append(record)
 
@@ -118,7 +149,12 @@ class FailureManager:
             self._save()
 
     def clear_all_failures(self):
-        """Reset all failure records."""
+        """Drop every failure record.
+
+        Note: the dashboard's Retry Failures action deliberately does *not*
+        call this - it attempts the failed uploads immediately and removes a
+        record only after that file uploads successfully.
+        """
         with self._lock:
             self._records.clear()
             self._failure_timestamps.clear()
@@ -126,6 +162,19 @@ class FailureManager:
             self._cooldown_until = 0
             self._paused = False
             self._save()
+
+    def reset_failure_control(self):
+        """Reset rate/cooldown/pause counters but keep every failure record.
+
+        A manual retry is an explicit user request; it must not be silently
+        skipped because the previous cycle tripped the rate limit. The records
+        themselves stay untouched so a failed retry is not reported as success.
+        """
+        with self._lock:
+            self._failure_timestamps.clear()
+            self._consecutive_failures = 0
+            self._cooldown_until = 0
+            self._paused = False
 
     # ------------------------------------------------------------------
     # Failure rate & cooldown
@@ -189,7 +238,7 @@ class FailureManager:
     # ------------------------------------------------------------------
 
     def get_all_failures(self) -> list[dict]:
-        """Return all failure records as dicts."""
+        """Return all failure records as dicts (safe to hand to the API)."""
         with self._lock:
             return [r.to_dict() for r in self._records]
 
