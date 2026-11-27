@@ -62,6 +62,13 @@ class Config:
             if auth.get("password") and not auth.get("username"):
                 raise ValueError("auth.username is required when auth.password is set")
 
+        # Optional fork toggle (absent from older config files -> default true).
+        # Reject non-booleans: a string like "false" is truthy and would silently
+        # enable syncing that the user meant to turn off.
+        sync_forks = github.get("sync_forks", True)
+        if not isinstance(sync_forks, bool):
+            raise ValueError("github.sync_forks must be true or false")
+
         # Validate filter_mode
         filter_mode = github.get("filter_mode", "blacklist")
         if filter_mode not in ("blacklist", "whitelist"):
@@ -102,6 +109,17 @@ class Config:
     @property
     def sync_private_repos(self) -> bool:
         return self._data["github"].get("sync_private_repos", False)
+
+    @property
+    def sync_forks(self) -> bool:
+        """Whether forked repositories are mirrored too.
+
+        Default True: a fork is just another repository the account owns.
+        Turning it off only skips uploading forks; they stay part of the
+        repository listing used as deletion evidence, so no OpenList data is
+        removed because of this switch.
+        """
+        return bool(self._data["github"].get("sync_forks", True))
 
     @property
     def filter_mode(self) -> str:

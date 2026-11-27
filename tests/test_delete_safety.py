@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from sync_app.config import Config  # noqa: E402
 from sync_app.failure_manager import FailureManager  # noqa: E402
 from sync_app.github_client import GitHubAPIError, GitHubAuthError, GitHubClient  # noqa: E402
 from sync_app.manual_retry import request_manual_retry  # noqa: E402
@@ -127,6 +128,7 @@ class FakeConfig:
         *,
         mirror_delete=True,
         sync_private_repos=False,
+        sync_forks=True,
         filter_mode="blacklist",
         repo_filter_list=None,
         delete_guard_min_count=5,
@@ -136,6 +138,7 @@ class FakeConfig:
         self.github_token = None
         self.github_usernames = ["alice"]
         self.sync_private_repos = sync_private_repos
+        self.sync_forks = sync_forks
         self.filter_mode = filter_mode
         self.repo_filter_list = repo_filter_list or []
         self.openlist_target_directory = "/github-sync"
@@ -410,13 +413,75 @@ class TestLocalConfigMustNotDelete(EngineTestCase):
         self.assertIn("alice/secret", engine.manifest._data)
         self.assertTrue(summary["warnings"])
 
-    def test_forked_repo_is_not_deleted(self):
+    def test_forked_repo_is_not_deleted_when_fork_sync_is_off(self):
         manifest = self.manifest_for(("repoA", ["a.txt"]), ("forked", ["f.txt"]))
         engine, openlist, _state = self.make_engine(
-            router_for([repo("repoA"), repo("forked", fork=True)], tree("a.txt")), manifest
+            router_for([repo("repoA"), repo("forked", fork=True)], tree("a.txt")), manifest,
+            sync_forks=False,
         )
         engine._sync_user(self.username, include_private=False)
         self.assertEqual(openlist.removed, [])
+
+
+# ---------------------------------------------------------------------------
+# Fork sync toggle (github.sync_forks, default on)
+# ---------------------------------------------------------------------------
+
+
+class TestForkSync(EngineTestCase):
+    def _stub_download(self, engine):
+        def fake_download(owner, repo, branch, file_path, dest_path):
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            with open(dest_path, "wb") as fh:
+                fh.write(b"content")
+            return True
+
+        engine.github.download_file = fake_download
+
+    def test_forks_are_synced_by_default(self):
+        engine, openlist, _state = self.make_engine(
+            router_for([repo("forked", fork=True)], tree("f.txt")), self.manifest_for()
+        )
+        self._stub_download(engine)
+        summary = engine._sync_user(self.username, include_private=False)
+
+        self.assertEqual(summary["repos_synced"], 1)
+        self.assertEqual(summary["files_uploaded"], 1)
+        self.assertEqual(openlist.uploaded, ["/github-sync/alice/forked/f.txt"])
+        self.assertIn("f.txt", engine.manifest.get_files("alice", "forked"))
+
+    def test_fork_sync_can_be_disabled(self):
+        engine, openlist, _state = self.make_engine(
+            router_for([repo("forked", fork=True)], tree("f.txt")), self.manifest_for(),
+            sync_forks=False,
+        )
+        summary = engine._sync_user(self.username, include_private=False)
+
+        self.assertEqual(summary["repos_synced"], 0)
+        self.assertEqual(openlist.uploaded, [])
+        self.assertEqual(openlist.removed, [])
+        self.assertEqual(engine.manifest._data, {})
+
+    def test_disabling_fork_sync_keeps_already_synced_forks(self):
+        manifest = self.manifest_for(("forked", ["f.txt"]))
+        engine, openlist, _state = self.make_engine(
+            router_for([repo("forked", fork=True)], tree("f.txt")), manifest, sync_forks=False
+        )
+        summary = engine._sync_user(self.username, include_private=False)
+
+        self.assertEqual(openlist.removed, [])
+        self.assertEqual(summary["files_deleted"], 0)
+        self.assertIn("alice/forked", engine.manifest._data)
+
+    def test_synced_fork_still_follows_mirror_delete(self):
+        manifest = self.manifest_for(("forked", ["gone.txt"]))
+        engine, openlist, _state = self.make_engine(
+            router_for([repo("forked", fork=True)], tree("a.txt")), manifest
+        )
+        self._stub_download(engine)
+        engine._sync_user(self.username, include_private=False)
+
+        self.assertEqual(openlist.removed_names, ["gone.txt"])
 
 
 # ---------------------------------------------------------------------------
@@ -1058,6 +1123,51 @@ class TestManifest(unittest.TestCase):
         self.manifest.set_branch("alice", "secret", "main")
         self.assertTrue(self.manifest.get_entry("alice", "secret")["private"],
                         "an omitted flag must not erase a known visibility")
+
+
+# ---------------------------------------------------------------------------
+# github.sync_forks config validation
+# ---------------------------------------------------------------------------
+
+
+class TestSyncForksConfig(unittest.TestCase):
+    @staticmethod
+    def _raw(**github_overrides):
+        github = {"usernames": ["alice"]}
+        github.update(github_overrides)
+        return {
+            "github": github,
+            "openlist": {},
+            "sync": {
+                "interval_hours": 6,
+                "max_threads": 4,
+                "max_retries": 3,
+                "retry_interval_seconds": 30,
+                "max_failures_per_minute": 10,
+                "cooldown_minutes": 5,
+            },
+            "web": {},
+        }
+
+    def _config(self, **github_overrides):
+        """Build a Config without touching YAML (that module is optional here)."""
+        config = Config.__new__(Config)
+        config._data = self._raw(**github_overrides)
+        return config
+
+    def test_sync_forks_defaults_to_true(self):
+        self.assertIs(self._config().sync_forks, True)
+
+    def test_sync_forks_can_be_turned_off(self):
+        self.assertIs(self._config(sync_forks=False).sync_forks, False)
+
+    def test_boolean_sync_forks_passes_validation(self):
+        self._config(sync_forks=True)._validate()
+        self._config(sync_forks=False)._validate()
+
+    def test_non_boolean_sync_forks_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self._config(sync_forks="false")._validate()
 
 
 if __name__ == "__main__":

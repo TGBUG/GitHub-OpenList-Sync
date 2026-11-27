@@ -40,7 +40,7 @@
    时，跳过该仓库的文件级删除并报错（大仓库场景）。
 4. **本地配置不能导致删除。** 仓库级删除的判据集合是「GitHub 返回的全部
    owner 仓库（含 fork 与 private）」，而不是「过滤后要同步的仓库」。因此
-   黑名单/白名单改动、`sync_private_repos` 开关、fork 跳过都不会再删数据。
+   黑名单/白名单改动、`sync_private_repos` / `sync_forks` 开关都不会再删数据。
    manifest 会记录仓库可见性，当私有仓库当前不可见（无 token / token 被拒 /
    关闭私有同步）时，即使它不在列表里也保留。
 5. **删除有总量护栏。** 当单次删除量 `>= delete_guard_min_count`（默认 5）

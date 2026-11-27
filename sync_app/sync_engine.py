@@ -687,9 +687,12 @@ class SyncEngine:
         syncable_repos: list[RepoInfo] = []
         skipped_visibility: list[str] = []
         skipped_filter: list[str] = []
+        sync_forks = self.config.sync_forks
         for repo in all_repos:
-            if repo.fork:
-                skipped_visibility.append(f"{repo.full_name} (fork)")
+            if repo.fork and not sync_forks:
+                skipped_visibility.append(
+                    f"{repo.full_name} (fork, not synced: github.sync_forks is false)"
+                )
                 continue
             if repo.private and not include_private:
                 skipped_visibility.append(f"{repo.full_name} (private)")
@@ -723,8 +726,9 @@ class SyncEngine:
 
         if not syncable_repos:
             logger.warning(
-                "No syncable repositories for user '%s' (none returned, or all were forks, "
-                "private, or filtered out).", username,
+                "No syncable repositories for user '%s' (none returned, or all were "
+                "skipped by github.sync_forks, github.sync_private_repos, or "
+                "github.repo_filter_list).", username,
             )
             with self._state_lock:
                 self.state.deleted_files += total_deleted

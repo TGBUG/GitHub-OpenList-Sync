@@ -27,6 +27,13 @@ github:
   # Default: false
   sync_private_repos: false
 
+  # Whether to sync forked repositories too
+  # Default: true (a fork is a repository the account owns)
+  # Setting it to false only skips uploading forks. They are still part of the
+  # GitHub listing used as deletion evidence, so mirror-delete never removes
+  # their data from OpenList; previously synced forks are kept as well.
+  sync_forks: true
+
   # --- Repository filter ---
   # Filter mode: "blacklist" (sync all except listed) or "whitelist" (only sync listed)
   # Default: "blacklist"
