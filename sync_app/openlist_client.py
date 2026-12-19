@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from typing import Optional
+from urllib.parse import quote
 
 import requests
 
@@ -190,15 +191,28 @@ class OpenListClient:
                 return False
         return True
 
+    @staticmethod
+    def _encode_file_path(path: str) -> str:
+        """Percent-encode a remote path for OpenList's ``File-Path`` header.
+
+        OpenList (AList) decodes this header server-side, and HTTP header
+        values passed through ``requests`` must be latin-1. Sending a raw
+        non-ASCII path raises ``UnicodeEncodeError: 'latin-1' codec can't
+        encode characters ...`` before the request is even sent, which is why
+        Chinese filenames used to fail with that repeated error.
+        """
+        return quote(path, safe="/")
+
     def upload_file(self, local_path: str, remote_path: str) -> bool:
         """Upload a file to OpenList using stream upload. Returns True on success."""
         file_size = os.path.getsize(local_path)
+        encoded_path = self._encode_file_path(remote_path)
 
         try:
             self._ensure_auth()
             url = self._api_url("/fs/put")
             headers = {
-                "File-Path": remote_path,
+                "File-Path": encoded_path,
                 "Content-Type": "application/octet-stream",
                 "Content-Length": str(file_size),
                 "Overwrite": "true",
@@ -228,6 +242,7 @@ class OpenListClient:
 
     def _upload_form(self, local_path: str, remote_path: str) -> bool:
         """Fallback: upload file using multipart form data."""
+        encoded_path = self._encode_file_path(remote_path)
         try:
             self._ensure_auth()
             url = self._api_url("/fs/form")
@@ -236,7 +251,7 @@ class OpenListClient:
             with open(local_path, "rb") as f:
                 files = {"file": (file_name, f, "application/octet-stream")}
                 headers = {
-                    "File-Path": remote_path,
+                    "File-Path": encoded_path,
                     "Overwrite": "true",
                 }
                 if self._token:
@@ -251,7 +266,7 @@ class OpenListClient:
             if response.status_code == 401:
                 self.login()
                 headers["Authorization"] = self._token
-                headers["File-Path"] = remote_path
+                headers["File-Path"] = encoded_path
                 headers["Overwrite"] = "true"
                 with open(local_path, "rb") as f:
                     files = {"file": (file_name, f, "application/octet-stream")}
